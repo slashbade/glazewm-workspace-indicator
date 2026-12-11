@@ -35,15 +35,35 @@ int main(int argc, char** argv) {
         Check(w.size() == 3 && w[0].label == L"聊天 <&>", "Unicode displayName");
         Check(w[1].label == L"2" && w[2].label.empty(), "Zebar nullish fallback");
         Check(w[0].focused && w[0].displayed && !w[2].focused && w[2].displayed, "focused vs displayed");
-        Check(IsUuid(w[0].id) && !IsUuid(L"foo; exit") && !IsUuid(L"zz6e95c5-ac46-48d7-aeec-e9f7947902e8"), "command argument validation");
+        auto changed = w;
+        changed[0].focused = false;
+        changed[1].focused = true;
+        changed[0].displayed = false;
+        changed[1].displayed = true;
+        changed[0].label = L"renamed";
+        Check(SameWorkspaceButtons(w, changed), "focus/display/label refresh must preserve pressed buttons");
+        changed[0].id = L"cc6e95c5-ac46-48d7-aeec-e9f7947902e8";
+        Check(!SameWorkspaceButtons(w, changed), "replacement workspace must replace captured click target");
+        changed = w;
+        std::swap(changed[0], changed[1]);
+        Check(!SameWorkspaceButtons(w, changed), "workspace reorder must update click targets");
+        changed.pop_back();
+        Check(!SameWorkspaceButtons(w, changed), "workspace removal must remove buttons");
+        changed = w;
+        changed[0].name = L"new";
+        Check(!SameWorkspaceButtons(w, changed), "renamed workspace must update captured name");
         bool rejected = false;
         try { ParseMonitors(R"({"success":false,"error":"failed"})"); } catch (...) { rejected = true; }
         Check(rejected, "IPC failure must not become an empty success");
         rejected = false;
         try { ParseMonitors("not json"); } catch (...) { rejected = true; }
         Check(rejected, "malformed JSON rejected");
-        FocusWorkspace(w[0].id);
-        Check(g_commands.front() == "command focus --container-id aa6e95c5-ac46-48d7-aeec-e9f7947902e8", "focus command");
+        FocusWorkspace(w[0].name);
+        FocusWorkspace(L"-聊天");
+        FocusWorkspace(L"two words");
+        FocusWorkspace(L"two\u3000words");
+        Check(g_commands == std::deque<std::string>{"command focus --workspace=1", "command focus --workspace=-聊天"},
+              "focus by configured name with one IPC argument");
         g_commands.clear(); // Tests never change the user's focused workspace.
         std::cout << "PASS: parsing, Unicode, state distinctions, command validation\n";
 

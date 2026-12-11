@@ -116,20 +116,17 @@ std::vector<Monitor> ParseMonitors(std::string_view json) {
     return monitors;
 }
 
-// Only UUIDs from the server are accepted as command arguments. Labels never
-// become shell commands, and no shell or CLI subprocess is started.
-bool IsUuid(std::wstring_view id) {
-    if (id.size() != 36) return false;
-    for (size_t i = 0; i < id.size(); ++i) {
-        if (i == 8 || i == 13 || i == 18 || i == 23) { if (id[i] != L'-') return false; }
-        else if (!((id[i] >= L'0' && id[i] <= L'9') || (id[i] >= L'a' && id[i] <= L'f') || (id[i] >= L'A' && id[i] <= L'F'))) return false;
+void FocusWorkspace(const std::wstring& name) {
+    if (g_unloading) return;
+    // GlazeWM's IPC parser uses Rust split_whitespace(), even inside quotes.
+    constexpr std::wstring_view whitespace = L" \t\n\v\f\r\u0085\u00a0\u1680"
+        L"\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000";
+    if (name.find_first_of(whitespace) != std::wstring::npos) {
+        Wh_Log(L"GlazeWM IPC cannot address a workspace name containing whitespace");
+        return;
     }
-    return true;
-}
-void FocusWorkspace(const std::wstring& id) {
-    if (g_unloading || !IsUuid(id)) return;
     std::lock_guard lock(g_stateMutex);
-    if (g_commands.size() < 16) g_commands.push_back("command focus --container-id " + winrt::to_string(id));
+    if (g_commands.size() < 16) g_commands.push_back("command focus --workspace=" + winrt::to_string(name));
 }
 
 struct HttpHandle {
@@ -196,7 +193,8 @@ void NetworkLoop() {
                 std::string response;
                 for (auto& command : commands) {
                     if (!Exchange(socket, command, response)) throw std::runtime_error("IPC command");
-                    if (!JsonObject::Parse(winrt::to_hstring(response)).GetNamedBoolean(L"success", false)) Wh_Log(L"GlazeWM rejected focus command");
+                    if (!JsonObject::Parse(winrt::to_hstring(response)).GetNamedBoolean(L"success", false))
+                        Wh_Log(L"GlazeWM rejected focus command: %s", winrt::to_hstring(response).c_str());
                 }
                 if (!Exchange(socket, "query monitors", response)) throw std::runtime_error("IPC query");
                 auto monitors = ParseMonitors(response);
@@ -250,6 +248,25 @@ void RemoveStrip(Strip& strip) {
     else strip.start.SetValue(FrameworkElement::MarginProperty(), strip.originalLocalMargin);
 }
 
+// Keep the same controls while focus/display state changes. Replacing a pressed
+// button during polling loses its pointer capture, so release never fires Click.
+bool SameWorkspaceButtons(const std::vector<Workspace>& before, const std::vector<Workspace>& after) {
+    return before.size() == after.size() && std::equal(before.begin(), before.end(), after.begin(),
+        [](const auto& a, const auto& b) { return a.id == b.id && a.name == b.name; });
+}
+
+void UpdateButton(const Controls::Button& button, const Workspace& workspace) {
+    auto grid = button.Content().as<Controls::Grid>();
+    grid.FindName(L"Label").as<Controls::TextBlock>().Text(g_settings.names ? workspace.name : workspace.label);
+    grid.FindName(L"ActiveLine").as<Controls::Border>().Visibility(workspace.focused ? Visibility::Visible : Visibility::Collapsed);
+    grid.FindName(L"DisplayedBackground").as<Controls::Border>().Visibility(workspace.displayed ? Visibility::Visible : Visibility::Collapsed);
+    std::wstring accessible = L"GlazeWM " + workspace.name + L": " + workspace.label;
+    if (workspace.focused) accessible += L" (focused)";
+    else if (workspace.displayed) accessible += L" (displayed)";
+    Automation::AutomationProperties::SetName(button, accessible);
+    Controls::ToolTipService::SetToolTip(button, winrt::box_value(accessible));
+}
+
 Controls::Button MakeButton(const Workspace& workspace) {
     // ThemeResource bindings remain live when Windows changes theme or enters
     // high contrast. User labels are assigned as Text, never parsed as XAML.
@@ -257,7 +274,9 @@ Controls::Button MakeButton(const Workspace& workspace) {
         Padding="10,0" MinWidth="32" Margin="2,0" CornerRadius="6" BorderThickness="0"
         Background="Transparent" FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="12"
         Foreground="{ThemeResource SystemControlForegroundBaseHighBrush}" VerticalAlignment="Center" HorizontalContentAlignment="Stretch">
-        <Grid MinWidth="16"><TextBlock x:Name="Label" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" VerticalAlignment="Center" TextAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="120"/>
+        <Grid MinWidth="16">
+        <Border x:Name="DisplayedBackground" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Margin="-10,0,-10,0" CornerRadius="6" IsHitTestVisible="False" Background="{ThemeResource SystemControlBackgroundListLowBrush}"/>
+        <TextBlock x:Name="Label" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" VerticalAlignment="Center" TextAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="120"/>
         <Border x:Name="ActiveLine" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Height="3" Width="16" CornerRadius="1.5" HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="0,0,0,1" Background="{ThemeResource SystemControlHighlightAccentBrush}"/>
         </Grid></Button>)").as<Controls::Button>();
     button.Height(g_settings.height);
@@ -265,20 +284,7 @@ Controls::Button MakeButton(const Workspace& workspace) {
     // Keep room for the 16-DIP underline even when collapsed, so short labels
     // stay centered and the button does not grow when it gains focus.
     grid.Height(g_settings.height);
-    auto label = grid.FindName(L"Label").as<Controls::TextBlock>();
-    label.Text(g_settings.names ? workspace.name : workspace.label);
-    grid.FindName(L"ActiveLine").as<Controls::Border>().Visibility(workspace.focused ? Visibility::Visible : Visibility::Collapsed);
-    if (workspace.displayed) {
-        auto background = Markup::XamlReader::Load(LR"(<Border xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" CornerRadius="6" Background="{ThemeResource SystemControlBackgroundListLowBrush}"/>)").as<Controls::Border>();
-        background.Margin({-10, 0, -10, 0});
-        background.IsHitTestVisible(false);
-        grid.Children().InsertAt(0, background);
-    }
-    std::wstring accessible = L"GlazeWM " + workspace.name + L": " + workspace.label;
-    if (workspace.focused) accessible += L" (focused)";
-    else if (workspace.displayed) accessible += L" (displayed)";
-    Automation::AutomationProperties::SetName(button, accessible);
-    Controls::ToolTipService::SetToolTip(button, winrt::box_value(accessible));
+    UpdateButton(button, workspace);
     return button;
 }
 
@@ -329,12 +335,16 @@ bool ApplyStyle(XamlRoot xamlRoot, HWND hwnd) {
     // Unsupported vertical/hidden Start layouts hide without reserving space.
     if (root.ActualHeight() > root.ActualWidth() || start.Visibility() != Visibility::Visible) workspaces.clear();
     if (s.shown != workspaces) {
-        ClearButtons(s);
-        for (auto& workspace : workspaces) {
-            auto button = MakeButton(workspace);
-            auto token = button.Click([id = workspace.id](auto&&, auto&&) { FocusWorkspace(id); });
-            s.handlers.emplace_back(button, token);
-            s.panel.Children().Append(button);
+        if (SameWorkspaceButtons(s.shown, workspaces)) {
+            for (size_t i = 0; i < workspaces.size(); ++i) UpdateButton(s.handlers[i].first, workspaces[i]);
+        } else {
+            ClearButtons(s);
+            for (auto& workspace : workspaces) {
+                auto button = MakeButton(workspace);
+                auto token = button.Click([name = workspace.name](auto&&, auto&&) { FocusWorkspace(name); });
+                s.handlers.emplace_back(button, token);
+                s.panel.Children().Append(button);
+            }
         }
         s.shown = workspaces;
     }

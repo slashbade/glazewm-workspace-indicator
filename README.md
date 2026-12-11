@@ -15,7 +15,7 @@ The indicator uses native Windows XAML controls inside the taskbar, with system 
 - Each taskbar shows the active workspaces on its monitor, in the order returned by GlazeWM.
 - Labels use `displayName` when present, falling back to `name`. Workspace names can also be selected explicitly.
 - An accent underline marks the focused workspace; a subtle background marks a displayed workspace. These states can differ across monitors.
-- Clicking a button focuses its workspace using its UUID.
+- Clicking a button switches to its workspace using the configured `name`. GlazeWM 3.10.1 splits IPC arguments on whitespace, so use a single-token `name` and put spaces in `displayName` if needed.
 - The strip scrolls horizontally when its contents exceed the available width.
 - Stale workspace buttons disappear when GlazeWM disconnects and return after reconnection.
 
