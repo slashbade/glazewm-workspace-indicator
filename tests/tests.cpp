@@ -3,22 +3,39 @@
 #include <stdexcept>
 
 void Check(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
+void StartWorkersForTest() {
+    g_stop = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+    Check(g_stop != nullptr, "create stop event");
+    Wh_ModAfterInit();
+    Check(g_network && g_refresh, "start both workers");
+}
+void UnloadForTest() {
+    Wh_ModBeforeUninit();
+    Wh_ModUninit();
+    Check(!g_network && !g_refresh && !g_stop, "release worker and event handles");
+}
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string(argv[1]) == "--host-exit") {
+            auto dll = LoadLibraryW(L"host-exit-test.dll");
+            Check(dll != nullptr, "load test mod");
+            auto start = reinterpret_cast<BOOL (*)()>(GetProcAddress(dll, "StartTestWorkers"));
+            Check(start && start(), "start test mod");
+            // Simulate Explorer exiting without calling Windhawk's unload callbacks.
+            ExitProcess(0);
+        }
         winrt::init_apartment();
         if (argc == 3 && std::string(argv[1]) == "--stall-port") {
             g_settings.port = std::stoi(argv[2]);
             Monitor stale; stale.device = L"stale";
             g_monitors.push_back(stale);
-            g_stop = CreateEvent(nullptr, TRUE, FALSE, nullptr);
-            g_network = std::thread(NetworkLoop);
+            StartWorkersForTest();
             // A mock server accepts the upgrade but never answers the query.
-            for (int i = 0; i < 35; ++i) { Sleep(100); CancelSocket(false); }
+            Sleep(3500);
             bool cleared;
             { std::lock_guard lock(g_stateMutex); cleared = g_monitors.empty(); }
             auto before = GetTickCount64();
-            g_unloading = true; SetEvent(g_stop); CancelSocket(true); g_network.join();
-            CloseHandle(g_stop); g_stop = nullptr;
+            UnloadForTest();
             Check(cleared, "stalled IPC must clear stale workspaces");
             Check(GetTickCount64() - before < 1500, "shutdown must cancel pending receive");
             std::cout << "PASS: stalled receive deadline, stale-state cleanup, pending receive cancellation\n";
@@ -68,15 +85,14 @@ int main(int argc, char** argv) {
         std::cout << "PASS: parsing, Unicode, state distinctions, command validation\n";
 
         // Exercise the actual WinHTTP client against the locally running WM.
-        g_stop = CreateEvent(nullptr, TRUE, FALSE, nullptr);
-        g_network = std::thread(NetworkLoop);
+        StartWorkersForTest();
         bool connected = false;
         for (int i = 0; i < 50; ++i) {
-            Sleep(100); CancelSocket(false);
+            Sleep(100);
             std::lock_guard lock(g_stateMutex);
             if (!g_monitors.empty()) { connected = true; break; }
         }
-        g_unloading = true; SetEvent(g_stop); CancelSocket(true); g_network.join(); CloseHandle(g_stop); g_stop = nullptr;
+        UnloadForTest();
         Check(connected, "live GlazeWM IPC unavailable (start GlazeWM before tests)");
         std::cout << "PASS: live WebSocket query and shutdown\n";
         return 0;

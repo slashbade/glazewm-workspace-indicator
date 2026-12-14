@@ -2,7 +2,7 @@
 // @id              glazewm-workspace-indicator
 // @name            GlazeWM Workspace Indicator
 // @description     Native workspace buttons immediately to the right of Start on Windows 11
-// @version         0.1.0
+// @version         0.1.1
 // @author          slashblade
 // @include         explorer.exe
 // @architecture    x86-64
@@ -56,7 +56,6 @@ Settings changes reload the mod. Disconnected indicators hide automatically.
 #include <deque>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 #undef GetCurrentTime
 #include <winrt/Windows.Data.Json.h>
@@ -87,7 +86,10 @@ std::vector<Monitor> g_monitors;
 std::deque<std::string> g_commands;
 std::atomic<bool> g_unloading = false;
 HANDLE g_stop = nullptr;
-std::thread g_network, g_refresh;
+// Short-lived Explorer processes can exit without Wh_ModBeforeUninit.
+// A global joinable std::thread would terminate the host during DLL detach.
+// Windows reclaims these handles on process exit. Normal unload waits below.
+HANDLE g_network = nullptr, g_refresh = nullptr;
 
 std::vector<Monitor> ParseMonitors(std::string_view json) {
     auto root = JsonObject::Parse(winrt::to_hstring(json));
@@ -553,21 +555,41 @@ BOOL Wh_ModInit() {
     g_stop = CreateEvent(nullptr, TRUE, FALSE, nullptr);
     return g_stop != nullptr;
 }
+template <void (*Loop)()>
+DWORD WINAPI RunWorker(void*) noexcept {
+    try {
+        Loop();
+        return 0;
+    } catch (...) {
+        Wh_Log(L"Background thread failed");
+        return 1;
+    }
+}
+
+void StopWorkers() {
+    g_unloading = true;
+    if (g_stop) SetEvent(g_stop);
+    CancelSocket(true);
+    for (auto worker : {&g_network, &g_refresh}) {
+        if (!*worker) continue;
+        WaitForSingleObject(*worker, INFINITE);
+        CloseHandle(*worker);
+        *worker = nullptr;
+    }
+}
+
 void Wh_ModAfterInit() {
-    try { g_network = std::thread(NetworkLoop); g_refresh = std::thread(RefreshLoop); }
-    catch (...) {
-        g_unloading = true; SetEvent(g_stop); CancelSocket(true);
-        if (g_network.joinable()) g_network.join();
+    g_network = CreateThread(nullptr, 0, RunWorker<NetworkLoop>, nullptr, 0, nullptr);
+    if (g_network)
+        g_refresh = CreateThread(nullptr, 0, RunWorker<RefreshLoop>, nullptr, 0, nullptr);
+    if (!g_refresh) {
+        StopWorkers();
         Wh_Log(L"Could not start background threads");
     }
 }
 void Wh_ModSettingsChanged(BOOL* reload) { *reload = TRUE; }
 void Wh_ModBeforeUninit() {
-    g_unloading = true;
-    if (g_stop) SetEvent(g_stop);
-    CancelSocket(true);
-    if (g_network.joinable()) g_network.join();
-    if (g_refresh.joinable()) g_refresh.join();
+    StopWorkers();
     if (auto taskbar = FindCurrentProcessTaskbarWnd()) ApplySettings(taskbar);
 }
 void Wh_ModUninit() {

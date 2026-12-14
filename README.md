@@ -8,7 +8,7 @@ Start   [ chat ━ ] [ web ] [ code ]   Search / Task View / Apps …
 
 The indicator uses native Windows XAML controls inside the taskbar, with system theme colors, rounded buttons, tooltips, and keyboard focus support. It connects directly to GlazeWM; no Zebar, Node.js, or helper process is required.
 
-**Status:** Experimental (0.1.0). Compilation and local GlazeWM IPC have been tested, but the mod has not yet been validated inside Explorer. See [Compatibility](#compatibility) before enabling it.
+**Status:** Experimental (0.1.1). This version fixes a crash when a short-lived Explorer process exits during sign-in. See [Compatibility](#compatibility) before enabling it.
 
 ## Features
 
@@ -28,6 +28,10 @@ Only active workspaces returned by GlazeWM are shown, including those currently 
 - GlazeWM 3.x running locally.
 
 ## Installation
+
+To update a local copy, edit the existing mod in Windhawk, replace its source with [glazewm-workspace-indicator.wh.cpp](glazewm-workspace-indicator.wh.cpp), and compile it again. Check that Windhawk shows version 0.1.1.
+
+For a new installation, follow these steps.
 
 1. Open Windhawk and select **Create a new mod**.
 2. Replace the editor contents with the complete [glazewm-workspace-indicator.wh.cpp](glazewm-workspace-indicator.wh.cpp) file.
@@ -64,7 +68,7 @@ The build script uses the compiler bundled with Windhawk, installed at `C:\Progr
 # Compile and link the mod; output is written to build/.
 .\scripts\build.ps1
 
-# Build and run parser, command validation, live IPC, and shutdown tests.
+# Test host exit, parsing, command validation, live IPC, and normal unload.
 .\scripts\build.ps1 -Test
 
 # Test stalled responses, stale-state cleanup, and receive cancellation.
@@ -74,7 +78,7 @@ python tests/stalled-peer.py
 
 To use a different Windhawk installation, pass `-Windhawk 'D:\Windhawk'` to the build script.
 
-The `-Test` run requires GlazeWM on the default port. It queries the running instance without sending workspace-switch commands. The stalled-peer test starts its own local mock server.
+The `-Test` run first loads a test DLL in a separate process and exits with both worker threads started, skipping Windhawk's normal unload callbacks. The live IPC test requires GlazeWM on the default port. It queries the running instance without sending workspace-switch commands. The stalled-peer test starts its own local mock server.
 
 The DLL in `build/` is for compilation checks. Install through the Windhawk editor so Windhawk generates its managed lifecycle entry points.
 
@@ -88,6 +92,7 @@ The UI locates the XAML root through `TaskbarHost`, reserves space beside Start,
 
 | Scenario | Expected behavior |
 | --- | --- |
+| Windows sign-in | The indicator appears once GlazeWM starts. No new Explorer crashes in the Windows Application log. |
 | Left / centered taskbar | Buttons sit beside Start without overlapping Search or app icons. |
 | Multiple monitors with different scaling | Each taskbar shows its monitor's workspaces at the correct scale. |
 | Mouse / keyboard activation | The target workspace receives focus without opening Start. |
