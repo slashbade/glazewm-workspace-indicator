@@ -1,18 +1,209 @@
 #include "../glazewm-workspace-indicator.wh.cpp"
+#include <winrt/Windows.UI.Xaml.Hosting.h>
+#include <chrono>
 #include <iostream>
 #include <stdexcept>
 
 void Check(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
+void TestWorkspaceConfig() {
+    auto entries = ParseWorkspaceConfig(
+        "\xEF\xBB\xBFgeneral:\r\n  name: ignore\r\nworkspaces: # ordered\r\n"
+        "  - name: '1'\r\n    display_name: \"聊天 #1\" # comment\r\n"
+        "  - display_name: 'it''s music'\n    name: '8'\n"
+        "  # An inactive workspace comes before an active one.\n"
+        "  - name: 6 # empty\n  - name: dev\n    bind_to_monitor: 1\n"
+        "window_rules:\n  - name: ignored\n");
+    Check(entries.size() == 4 && entries[0].label == L"聊天 #1" && entries[1].label == L"it's music" &&
+          entries[2].name == L"6" && entries[2].label == L"6", "workspace config labels and order");
+    std::vector<Monitor> monitors = {
+        {L"A", 0, 0, {{L"id-1", L"dev", L"dev", true, true}}},
+        {L"B", 1920, 0, {{L"id-2", L"1", L"chat", false, true}}}
+    };
+    auto snapshot = monitors;
+    ApplyWorkspaceConfig(snapshot, entries);
+    auto& first = snapshot[0].workspaces;
+    auto& second = snapshot[1].workspaces;
+    Check(first.size() == 4 && first[3].focused && first[3].displayed && !first[0].displayed &&
+          second[0].displayed && !second[3].displayed && SameWorkspaceButtons(first, second),
+          "all configured buttons with per-monitor runtime state");
+    FocusWorkspace(first[2].name);
+    Check(g_commands == std::deque<std::string>{"command focus --workspace=6"}, "focus inactive workspace");
+    g_commands.clear();
+    monitors[0].workspaces = {{L"new-id", L"6", L"6", true, true}};
+    ApplyWorkspaceConfig(monitors, entries);
+    Check(SameWorkspaceButtons(first, monitors[0].workspaces) && monitors[0].workspaces[2].focused,
+          "activation preserves button identity");
+    auto updated = ParseWorkspaceConfig("workspaces:\n- name: dev\n- name: '9'\n");
+    ApplyWorkspaceConfig(monitors, updated);
+    Check(monitors[0].workspaces == updated, "reflect workspace additions, removals and order");
+    ApplyWorkspaceConfig(monitors, ParseWorkspaceConfig("workspaces:\n  - display_name: incomplete\n"));
+    Check(monitors[0].workspaces == updated, "invalid config leaves IPC snapshot intact");
+}
+
+void TestConfigReload() {
+    wchar_t directory[MAX_PATH], path[MAX_PATH];
+    auto length = GetTempPathW(ARRAYSIZE(directory), directory);
+    Check(length && length < ARRAYSIZE(directory) && GetTempFileNameW(directory, L"gwm", 0, path),
+          "create temporary workspace config");
+    struct Cleanup {
+        PCWSTR path;
+        ~Cleanup() { DeleteFileW(path); }
+    } cleanup{path};
+    WorkspaceConfig config;
+    config.path = path;
+    auto rewrite = [&](std::string_view contents, DWORD stamp) {
+        auto file = CreateFileW(path, GENERIC_WRITE, 0, nullptr, TRUNCATE_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        Check(file != INVALID_HANDLE_VALUE, "open temporary workspace config");
+        DWORD bytes = 0;
+        FILETIME modified{stamp, 31000000};
+        bool ok = WriteFile(file, contents.data(), static_cast<DWORD>(contents.size()), &bytes, nullptr) &&
+                  bytes == contents.size() && SetFileTime(file, nullptr, nullptr, &modified);
+        CloseHandle(file);
+        Check(ok, "write temporary workspace config");
+        config.nextCheck = 0;
+        config.Refresh();
+    };
+    rewrite("workspaces:\n  - name: '1'\n", 10000000);
+    Check(config.entries.size() == 1, "first read");
+    rewrite("workspaces:\n  - name: '1'\n  - name: '9'\n", 40000000);
+    Check(config.entries.size() == 2 && config.entries.back().name == L"9", "automatic addition");
+    rewrite("workspaces:\n  - name: '9'\n", 70000000);
+    Check(config.entries.size() == 1 && config.entries.front().name == L"9", "automatic removal");
+}
+
+void TestStripWidth() {
+    Controls::StackPanel panel;
+    panel.Orientation(Controls::Orientation::Horizontal);
+    for (int i = 1; i <= 9; ++i)
+        panel.Children().Append(MakeButton({L"", std::to_wstring(i), L""}));
+    Check(MeasureStrip(panel) == 9 * 24, "match tray icon spacing for single digits");
+    auto first = panel.Children().GetAt(0).as<Controls::Button>();
+    UpdateButton(first, {L"", L"1", L"", true, true});
+    Check(MeasureStrip(panel) == 9 * 24, "selection does not move labels");
+    panel.Arrange({0, 0, 9 * 24, 32});
+    auto grid = first.Content().as<Controls::Grid>();
+    auto line = grid.FindName(L"ActiveLine").as<Controls::Border>();
+    Check(first.ActualWidth() == 24 && first.ActualHeight() == 32, "full-height hit area");
+    Check(grid.Children().Size() == 2 && line.Visibility() == Visibility::Visible, "only label and focus underline");
+    Check(line.ActualWidth() == 10 && line.ActualHeight() == 2, "compact accent underline");
+    auto bottom = line.TransformToVisual(first).TransformPoint({0, 0}).Y + line.ActualHeight();
+    Check(std::abs(first.ActualHeight() - bottom - 3) < 0.5, "match the native app underline inset");
+    UpdateButton(first, {L"", L"1", L"", false, true});
+    Check(line.Visibility() == Visibility::Collapsed, "only the focused workspace is underlined");
+    auto label = MakeButton({L"", L"music", L""});
+    panel.Children().Append(label);
+    auto width = MeasureStrip(panel);
+    Check(width > 10 * 24, "short names expand to fit");
+    for (int i = 0; i < 4; ++i) panel.Children().Append(MakeButton({L"", L"9", L""}));
+    Check(MeasureStrip(panel) == width + 4 * 24, "show all buttons past the old width limit");
+    panel.Children().RemoveAtEnd();
+    Check(MeasureStrip(panel) == width + 3 * 24, "recompute full width on removal");
+}
+
+void TestFrameLookup() {
+    // Use a real XAML tree with a Border standing in for Explorer's private TaskbarFrame.
+    constexpr auto frameClass = L"Windows.UI.Xaml.Controls.Border";
+    Controls::Grid container;
+    Controls::Border frame;
+    container.Children().Append(frame);
+    Check(FindSelfOrChildByClassName(frame, frameClass) == frame, "26H2 frame as content");
+    Check(FindSelfOrChildByClassName(container, frameClass) == frame, "legacy frame inside content");
+    Check(!FindSelfOrChildByClassName(container, L"Taskbar.TaskbarFrame"), "unrelated content");
+    Check(!FindSelfOrChildByClassName(nullptr, frameClass), "missing content");
+}
+void TestTaskbarSpacing() {
+    Controls::StackPanel repeater;
+    repeater.Orientation(Controls::Orientation::Horizontal);
+    Controls::Button start;
+    start.Width(40);
+    start.MinWidth(32);
+    start.IsTabStop(true);
+    Controls::Border app;
+    app.Width(30);
+    repeater.Children().Append(start);
+    repeater.Children().Append(app);
+    auto layout = [&] {
+        repeater.Measure({1600, 32});
+        repeater.Arrange({0, 0, 1600, 32});
+        return app.TransformToVisual(repeater).TransformPoint({0, 0}).X;
+    };
+    Check(layout() == 40, "initial app position");
+    Strip strip{};
+    strip.repeater = repeater;
+    strip.start = start;
+    g_settings.hideStart = true;
+    PrepareSpacing(strip, true);
+    for (double space : {288., 120., 0., 288.}) {
+        ReserveSpace(strip, space);
+        Check(layout() == space && start.ActualWidth() == 0, "only reserve the workspace strip");
+        Check(repeater.Margin() == Thickness{}, "26H2 tray container must not move");
+        Check(!start.IsHitTestVisible() && !start.IsTabStop(), "hidden Start must not take input");
+    }
+    RestoreSpacing(strip);
+    Check(layout() == 40 && start.MinWidth() == 32 && start.IsHitTestVisible() && start.IsTabStop(),
+          "restore Start on unload");
+    Check(start.ReadLocalValue(FrameworkElement::MaxWidthProperty()) == DependencyProperty::UnsetValue(),
+          "restore unset maximum width");
+    Strip legacy{};
+    legacy.repeater = repeater;
+    legacy.start = start;
+    PrepareSpacing(legacy, false);
+    UpdateHiddenButtons(legacy);
+    ReserveSpace(legacy, 120);
+    Check(start.Visibility() == Visibility::Collapsed && repeater.Margin().Left == 120,
+          "legacy hidden Start spacing");
+    RestoreSpacing(legacy);
+    for (const auto& hidden : legacy.hidden) RestoreVisibility(hidden);
+    Check(layout() == 40 && repeater.Margin() == Thickness{}, "restore legacy layout");
+
+    g_settings.hideStart = false;
+    start.Margin({0, 0, 4, 0});
+    Strip visible{};
+    visible.repeater = repeater;
+    visible.start = start;
+    PrepareSpacing(visible, true);
+    ReserveSpace(visible, 120);
+    Check(layout() == 164 && start.IsHitTestVisible() && repeater.Margin() == Thickness{},
+          "visible Start keeps original spacing and input");
+    RestoreSpacing(visible);
+    Check(layout() == 44, "restore explicit Start margin");
+}
 void StartWorkersForTest() {
-    g_stop = CreateEvent(nullptr, TRUE, FALSE, nullptr);
-    Check(g_stop != nullptr, "create stop event");
+    Check(CreateWorkerEvents(), "create worker events");
     Wh_ModAfterInit();
-    Check(g_network && g_refresh, "start both workers");
+    Check(g_network && g_refresh && g_events, "start all workers");
 }
 void UnloadForTest() {
     Wh_ModBeforeUninit();
     Wh_ModUninit();
-    Check(!g_network && !g_refresh && !g_stop, "release worker and event handles");
+    Check(!g_network && !g_refresh && !g_events && !g_stop && !g_queryWake && !g_uiWake,
+          "release worker and event handles");
+}
+void TestEventWake(int port, bool fallback) {
+    g_settings.port = port;
+    g_settings.configPath = L"missing-test-config.yaml";
+    g_settings.refresh = fallback ? 150 : 5000;
+    // Consume UI notifications here instead of invoking the Explorer bridge.
+    Check(CreateWorkerEvents(), "create worker events");
+    g_network = CreateThread(nullptr, 0, RunWorker<NetworkLoop>, nullptr, 0, nullptr);
+    g_events = CreateThread(nullptr, 0, RunWorker<EventLoop>, nullptr, 0, nullptr);
+    auto waitForFocus = [](PCWSTR name, DWORD timeout) {
+        if (WaitForSingleObject(g_uiWake, timeout) != WAIT_OBJECT_0) return false;
+        std::lock_guard lock(g_stateMutex);
+        return !g_monitors.empty() && !g_monitors.front().workspaces.empty() &&
+               g_monitors.front().workspaces.front().name == name && g_monitors.front().workspaces.front().focused;
+    };
+    bool initial = waitForFocus(L"1", 2000);
+    bool refreshed = waitForFocus(L"2", 750) && g_subscribed.load() == !fallback;
+    auto start = std::chrono::steady_clock::now();
+    FocusWorkspace(L"3");
+    bool clicked = waitForFocus(L"3", 500);
+    auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start);
+    UnloadForTest();
+    Check(initial && refreshed, "event or fallback poll must publish changed state");
+    Check(clicked, "click must wake the query worker before the next poll");
+    std::cout << (fallback ? "PASS: polling fallback" : "PASS: event wakeup")
+              << ", mock click to UI notification in " << elapsed.count() << " ms\n";
 }
 int main(int argc, char** argv) {
     try {
@@ -24,7 +215,21 @@ int main(int argc, char** argv) {
             // Simulate Explorer exiting without calling Windhawk's unload callbacks.
             ExitProcess(0);
         }
+        if (argc == 2 && std::string(argv[1]) == "--xaml") {
+            winrt::init_apartment(winrt::apartment_type::single_threaded);
+            auto manager = Hosting::WindowsXamlManager::InitializeForCurrentThread();
+            TestFrameLookup();
+            TestTaskbarSpacing();
+            TestStripWidth();
+            manager.Close();
+            std::cout << "PASS: XAML frame lookup, hidden Start spacing, restoration and full strip width\n";
+            return 0;
+        }
         winrt::init_apartment();
+        if (argc == 3 && (std::string(argv[1]) == "--wake-port" || std::string(argv[1]) == "--fallback-port")) {
+            TestEventWake(std::stoi(argv[2]), std::string(argv[1]) == "--fallback-port");
+            return 0;
+        }
         if (argc == 3 && std::string(argv[1]) == "--stall-port") {
             g_settings.port = std::stoi(argv[2]);
             Monitor stale; stale.device = L"stale";
@@ -41,6 +246,9 @@ int main(int argc, char** argv) {
             std::cout << "PASS: stalled receive deadline, stale-state cleanup, pending receive cancellation\n";
             return 0;
         }
+        TestWorkspaceConfig();
+        TestConfigReload();
+        std::cout << "PASS: configuration order, inactive buttons, activation and config changes\n";
         const auto monitors = ParseMonitors(R"({"success":true,"data":{"monitors":[
           {"deviceName":"display1","x":-1920,"y":0,"children":[
             {"type":"workspace","id":"aa6e95c5-ac46-48d7-aeec-e9f7947902e8","name":"1","displayName":"聊天 <&>","hasFocus":true,"isDisplayed":true},
@@ -85,15 +293,31 @@ int main(int argc, char** argv) {
         std::cout << "PASS: parsing, Unicode, state distinctions, command validation\n";
 
         // Exercise the actual WinHTTP client against the locally running WM.
+        WorkspaceConfig config;
+        config.Refresh();
         StartWorkersForTest();
         bool connected = false;
+        bool complete = false;
         for (int i = 0; i < 50; ++i) {
             Sleep(100);
             std::lock_guard lock(g_stateMutex);
-            if (!g_monitors.empty()) { connected = true; break; }
+            if (!g_monitors.empty()) {
+                connected = true;
+                complete = std::all_of(g_monitors.begin(), g_monitors.end(), [&](const Monitor& monitor) {
+                    return SameWorkspaceButtons(config.entries, monitor.workspaces);
+                });
+                break;
+            }
         }
+        for (int i = 0; i < 40 && !g_subscribed; ++i) Sleep(25);
+        bool subscribed = g_subscribed;
         UnloadForTest();
         Check(connected, "live GlazeWM IPC unavailable (start GlazeWM before tests)");
+        std::cout << (subscribed ? "PASS: live event subscription\n" : "INFO: using polling fallback\n");
+        if (!config.entries.empty()) {
+            Check(complete, "live configured workspace list");
+            std::cout << "PASS: " << config.entries.size() << " configured workspaces per monitor\n";
+        }
         std::cout << "PASS: live WebSocket query and shutdown\n";
         return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

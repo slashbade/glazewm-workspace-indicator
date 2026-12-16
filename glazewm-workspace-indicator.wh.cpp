@@ -2,7 +2,7 @@
 // @id              glazewm-workspace-indicator
 // @name            GlazeWM Workspace Indicator
 // @description     Native workspace buttons immediately to the right of Start on Windows 11
-// @version         0.1.1
+// @version         0.1.5
 // @author          slashblade
 // @include         explorer.exe
 // @architecture    x86-64
@@ -14,16 +14,16 @@
 /*
 # GlazeWM Workspace Indicator
 Windows 11 native XAML workspace buttons beside Start. Requires GlazeWM 3.x.
-Each taskbar shows that monitor's active workspaces, using displayName or name,
-like Zebar's starter widget. Click to focus a workspace.
+Each taskbar shows every workspace in GlazeWM configuration order, including
+empty ones. Click a button to focus its workspace. The strip uses its full width.
 
-Focused workspaces have an accent underline; displayed workspaces have a subtle
-background. Native button hover, keyboard focus, tooltips and theme resources.
+A short accent underline marks the focused workspace. Buttons use native
+hover, keyboard focus, tooltips and theme resources.
 Connects directly to local GlazeWM IPC; no Zebar or helper process required.
 
 Experimental: Windows taskbar internals vary by build. First enable may require
-Microsoft symbol downloads. Horizontal Windows 11 taskbar only. Keep Start
-visible. Mods which reposition Start or change its margins can conflict.
+Microsoft symbol downloads. Horizontal Windows 11 taskbar only. Use the mod's
+own settings to hide Start or pinned and running app buttons.
 Settings changes reload the mod. Disconnected indicators hide automatically.
 */
 // ==/WindhawkModReadme==
@@ -33,18 +33,25 @@ Settings changes reload the mod. Disconnected indicators hide automatically.
 - port: 6123
   $name: GlazeWM IPC port
 - refreshMs: 300
-  $name: Refresh interval (ms)
-  $description: Clamped to 100–5000 ms. Uses a persistent local WebSocket.
-- labelMode: displayName
+  $name: Fallback polling interval (ms)
+  $description: Used when event subscriptions are unavailable. Clicks and focus events always trigger immediate updates.
+- configPath: ''
+  $name: GlazeWM config file
+  $description: Leave blank to read %USERPROFILE%\.glzr\glazewm\config.yaml.
+- labelMode: name
   $name: Workspace label
   $options:
-    - displayName: Display name (Zebar default)
     - name: Workspace name / number
-- maxWidth: 280
-  $name: Maximum strip width (DIPs)
-  $description: Horizontally scrolls when there are too many workspaces.
+    - displayName: Display name
 - buttonHeight: 32
   $name: Button height (DIPs)
+- hideStartButton: false
+  $name: Hide Start button
+  $name:zh-CN: 不显示开始按钮
+- hideTaskbarApps: false
+  $name: Hide taskbar app buttons
+  $name:zh-CN: 不显示任务栏应用按钮
+  $description: Hide buttons for pinned and running apps on each taskbar.
 */
 // ==/WindhawkModSettings==
 
@@ -54,6 +61,7 @@ Settings changes reload the mod. Disconnected indicators hide automatically.
 #include <atomic>
 #include <cmath>
 #include <deque>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -79,17 +87,23 @@ struct Monitor {
     std::wstring device;
     int x = 0, y = 0;
     std::vector<Workspace> workspaces;
+    bool operator==(const Monitor&) const = default;
 };
-struct Settings { int port = 6123, refresh = 300, maxWidth = 280, height = 32; bool names = false; } g_settings;
+struct Settings {
+    int port = 6123, refresh = 300, height = 32;
+    bool names = true, hideStart = false, hideApps = false;
+    std::wstring configPath;
+} g_settings;
 std::mutex g_stateMutex;
 std::vector<Monitor> g_monitors;
 std::deque<std::string> g_commands;
 std::atomic<bool> g_unloading = false;
-HANDLE g_stop = nullptr;
+std::atomic<bool> g_subscribed = false;
+HANDLE g_stop = nullptr, g_queryWake = nullptr, g_uiWake = nullptr;
 // Short-lived Explorer processes can exit without Wh_ModBeforeUninit.
 // A global joinable std::thread would terminate the host during DLL detach.
 // Windows reclaims these handles on process exit. Normal unload waits below.
-HANDLE g_network = nullptr, g_refresh = nullptr;
+HANDLE g_network = nullptr, g_refresh = nullptr, g_events = nullptr;
 
 std::vector<Monitor> ParseMonitors(std::string_view json) {
     auto root = JsonObject::Parse(winrt::to_hstring(json));
@@ -118,6 +132,136 @@ std::vector<Monitor> ParseMonitors(std::string_view json) {
     return monitors;
 }
 
+// GlazeWM 3.x only reports active workspaces over IPC. Read just the top-level
+// workspaces block in its standard config format, without a YAML dependency.
+std::string_view Trim(std::string_view value) {
+    auto first = value.find_first_not_of(" \t\r");
+    if (first == value.npos) return {};
+    return value.substr(first, value.find_last_not_of(" \t\r") - first + 1);
+}
+
+std::wstring WorkspaceScalar(std::string_view value) {
+    value = Trim(value);
+    if (value.empty() || value.front() == '#') return {};
+    if (value.front() == '\'' || value.front() == '"') {
+        std::string decoded;
+        for (size_t i = 1; i < value.size(); ++i) {
+            if (value.front() == '"' && value[i] == '\\') { ++i; continue; }
+            if (value[i] != value.front()) { decoded += value[i]; continue; }
+            if (value.front() == '\'' && i + 1 < value.size() && value[i + 1] == '\'') {
+                decoded += '\'';
+                ++i;
+                continue;
+            }
+            auto rest = Trim(value.substr(i + 1));
+            if (!rest.empty() && rest.front() != '#') break;
+            if (value.front() == '\'') return std::wstring(winrt::to_hstring(decoded));
+            return std::wstring(JsonValue::Parse(winrt::to_hstring(value.substr(0, i + 1))).GetString());
+        }
+        throw std::runtime_error("Invalid quoted workspace field");
+    }
+    value = Trim(value.substr(0, std::min(value.find(" #"), value.find("\t#"))));
+    if (value == "null" || value == "~") return {};
+    if (value.find_first_of("|>&*![{") == 0) throw std::runtime_error("Unsupported workspace field");
+    return std::wstring(winrt::to_hstring(value));
+}
+
+std::vector<Workspace> ParseWorkspaceConfig(std::string_view yaml) {
+    if (yaml.starts_with("\xEF\xBB\xBF")) yaml.remove_prefix(3);
+    std::vector<Workspace> result;
+    bool inWorkspaces = false;
+    size_t listIndent = yaml.npos;
+    while (!yaml.empty()) {
+        auto end = yaml.find('\n');
+        auto raw = yaml.substr(0, end);
+        yaml.remove_prefix(end == yaml.npos ? yaml.size() : end + 1);
+        auto line = Trim(raw);
+        if (line.empty() || line.front() == '#') continue;
+        auto indent = raw.find_first_not_of(" \t");
+        if (!inWorkspaces) {
+            if (indent == 0 && line.starts_with("workspaces:")) {
+                auto tail = Trim(line.substr(sizeof("workspaces:") - 1));
+                if (!tail.empty() && tail.front() != '#') return {};
+                inWorkspaces = true;
+            }
+            continue;
+        }
+        bool item = line == "-" || line.starts_with("- ");
+        if (!indent && !item) break;
+        if (item && (listIndent == yaml.npos || indent == listIndent)) {
+            listIndent = indent;
+            result.emplace_back();
+            line = Trim(line.substr(1));
+        } else if (result.empty() || indent <= listIndent) return {};
+        if (line.starts_with("name:")) result.back().name = WorkspaceScalar(line.substr(5));
+        else if (line.starts_with("display_name:")) result.back().label = WorkspaceScalar(line.substr(13));
+    }
+    for (auto& ws : result) {
+        if (ws.name.empty()) return {};
+        if (ws.label.empty()) ws.label = ws.name;
+    }
+    return result;
+}
+
+std::wstring WorkspaceConfigPath() {
+    if (!g_settings.configPath.empty()) return g_settings.configPath;
+    wchar_t path[MAX_PATH];
+    DWORD size = ExpandEnvironmentStringsW(L"%USERPROFILE%\\.glzr\\glazewm\\config.yaml", path, ARRAYSIZE(path));
+    return size && size <= ARRAYSIZE(path) ? path : L"";
+}
+
+struct WorkspaceConfig {
+    std::wstring path = WorkspaceConfigPath();
+    std::vector<Workspace> entries;
+    FILETIME modified{};
+    ULONGLONG nextCheck = 0;
+
+    void Refresh() {
+        auto now = GetTickCount64();
+        if (now < nextCheck) return;
+        nextCheck = now + 1000;
+        WIN32_FILE_ATTRIBUTE_DATA info{};
+        if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info)) {
+            entries.clear();
+            modified = {};
+            return;
+        }
+        if (CompareFileTime(&modified, &info.ftLastWriteTime) == 0) return;
+        if (info.nFileSizeHigh || info.nFileSizeLow > 4 * 1024 * 1024) {
+            entries.clear();
+            return;
+        }
+        std::string data(info.nFileSizeLow, '\0');
+        HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return;
+        DWORD bytes = 0;
+        BOOL read = ReadFile(file, data.data(), info.nFileSizeLow, &bytes, nullptr);
+        CloseHandle(file);
+        if (!read || bytes != data.size()) return;
+        try { entries = ParseWorkspaceConfig(data); }
+        catch (...) { entries.clear(); }
+        modified = info.ftLastWriteTime;
+        if (entries.empty()) Wh_Log(L"Could not read the workspace list, showing active workspaces only");
+    }
+};
+
+void ApplyWorkspaceConfig(std::vector<Monitor>& monitors, const std::vector<Workspace>& entries) {
+    if (entries.empty()) return;
+    for (auto& monitor : monitors) {
+        auto active = std::move(monitor.workspaces);
+        monitor.workspaces = entries;
+        for (auto& ws : monitor.workspaces) {
+            auto match = std::find_if(active.begin(), active.end(), [&](const auto& item) { return item.name == ws.name; });
+            if (match == active.end()) continue;
+            // The name is the click target. Keep the button when a workspace
+            // gains or loses a runtime id, including while the pointer is down.
+            ws.focused = match->focused;
+            ws.displayed = match->displayed;
+        }
+    }
+}
+
 void FocusWorkspace(const std::wstring& name) {
     if (g_unloading) return;
     // GlazeWM's IPC parser uses Rust split_whitespace(), even inside quotes.
@@ -128,7 +272,10 @@ void FocusWorkspace(const std::wstring& name) {
         return;
     }
     std::lock_guard lock(g_stateMutex);
-    if (g_commands.size() < 16) g_commands.push_back("command focus --workspace=" + winrt::to_string(name));
+    if (g_commands.size() < 16) {
+        g_commands.push_back("command focus --workspace=" + winrt::to_string(name));
+        if (g_queryWake) SetEvent(g_queryWake);
+    }
 }
 
 struct HttpHandle {
@@ -137,75 +284,143 @@ struct HttpHandle {
     ~HttpHandle() { if (value) WinHttpCloseHandle(value); }
     HttpHandle(const HttpHandle&) = delete;
 };
-// The refresh thread enforces a deadline even if a WebSocket peer stalls.
-// Closing the published handle cancels an outstanding synchronous receive.
-std::mutex g_socketMutex;
-HINTERNET g_socket = nullptr;
-ULONGLONG g_deadline = 0;
-void CancelSocket(bool force) {
-    std::lock_guard lock(g_socketMutex);
-    if (g_socket && (force || (g_deadline && GetTickCount64() >= g_deadline))) {
-        WinHttpCloseHandle(g_socket);
-        g_socket = nullptr;
-        g_deadline = 0;
+// One worker owns each channel. The watchdog and unload path can cancel
+// a blocking receive by closing its published WebSocket handle.
+struct SocketSlot {
+    std::mutex mutex;
+    HINTERNET handle = nullptr;
+    ULONGLONG deadline = 0;
+
+    void Cancel(bool force) {
+        std::lock_guard lock(mutex);
+        if (handle && (force || (deadline && GetTickCount64() >= deadline))) {
+            WinHttpCloseHandle(handle);
+            handle = nullptr;
+            deadline = 0;
+        }
     }
-}
-bool Exchange(HINTERNET socket, const std::string& command, std::string& response) {
-    {
-        std::lock_guard lock(g_socketMutex);
-        if (g_socket != socket || g_unloading) return false;
-        g_deadline = GetTickCount64() + 2000;
+} g_querySocket, g_eventSocket;
+
+struct WebSocket {
+    SocketSlot& slot;
+    HttpHandle session, connection, request;
+    HINTERNET socket = nullptr;
+
+    explicit WebSocket(SocketSlot& slot) : slot(slot) {}
+    ~WebSocket() { slot.Cancel(true); }
+
+    void Connect() {
+        session.value = WinHttpOpen(L"GlazeWM Windhawk/0.1", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
+        if (!session.value) throw std::runtime_error("WinHttpOpen");
+        WinHttpSetTimeouts(session.value, 1000, 1000, 1000, 1000);
+        connection.value = WinHttpConnect(session.value, L"127.0.0.1", g_settings.port, 0);
+        if (!connection.value) throw std::runtime_error("WinHttpConnect");
+        request.value = WinHttpOpenRequest(connection.value, L"GET", L"/", nullptr, nullptr, nullptr, 0);
+        if (!request.value || !WinHttpSetOption(request.value, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0) ||
+            !WinHttpSendRequest(request.value, nullptr, 0, nullptr, 0, 0, 0) || !WinHttpReceiveResponse(request.value, nullptr))
+            throw std::runtime_error("IPC connection");
+        std::lock_guard lock(slot.mutex);
+        if (g_unloading) throw std::runtime_error("Unloading");
+        socket = WinHttpWebSocketCompleteUpgrade(request.value, 0);
+        if (!socket) throw std::runtime_error("IPC upgrade");
+        slot.handle = socket;
     }
-    if (WinHttpWebSocketSend(socket, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
-                            const_cast<char*>(command.data()), static_cast<DWORD>(command.size()))) return false;
-    response.clear();
-    for (;;) {
-        char buffer[8192]; DWORD count = 0; WINHTTP_WEB_SOCKET_BUFFER_TYPE type;
-        if (WinHttpWebSocketReceive(socket, buffer, sizeof(buffer), &count, &type)) return false;
-        if (type != WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE && type != WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE) return false;
-        if (response.size() + count > 8 * 1024 * 1024) return false;
-        response.append(buffer, count);
-        if (type == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE) break;
+
+    void Receive(std::string& response) {
+        response.clear();
+        for (;;) {
+            char buffer[8192];
+            DWORD count = 0;
+            WINHTTP_WEB_SOCKET_BUFFER_TYPE type;
+            if (g_unloading || WinHttpWebSocketReceive(socket, buffer, sizeof(buffer), &count, &type) ||
+                (type != WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE && type != WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE) ||
+                response.size() + count > 8 * 1024 * 1024) throw std::runtime_error("IPC receive");
+            response.append(buffer, count);
+            if (type == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE) return;
+        }
     }
-    std::lock_guard lock(g_socketMutex);
-    g_deadline = 0;
-    return g_socket == socket;
-}
-void NetworkLoop() {
+
+    void Exchange(const std::string& command, std::string& response) {
+        {
+            std::lock_guard lock(slot.mutex);
+            if (slot.handle != socket || g_unloading) throw std::runtime_error("IPC closed");
+            slot.deadline = GetTickCount64() + 2000;
+        }
+        if (WinHttpWebSocketSend(socket, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
+                                 const_cast<char*>(command.data()), static_cast<DWORD>(command.size())))
+            throw std::runtime_error("IPC send");
+        Receive(response);
+        std::lock_guard lock(slot.mutex);
+        if (slot.handle != socket) throw std::runtime_error("IPC timeout");
+        slot.deadline = 0;
+    }
+};
+
+// Keep notifications off the request socket so a push can never be
+// mistaken for a command reply. Auto-reset events coalesce pending updates.
+void EventLoop() {
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
     while (!g_unloading) {
         try {
-            HttpHandle session(WinHttpOpen(L"GlazeWM Windhawk/0.1", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0));
-            if (!session.value) throw std::runtime_error("WinHttpOpen");
-            WinHttpSetTimeouts(session.value, 1000, 1000, 1000, 1000);
-            HttpHandle connection(WinHttpConnect(session.value, L"127.0.0.1", g_settings.port, 0));
-            HttpHandle request(WinHttpOpenRequest(connection.value, L"GET", L"/", nullptr, nullptr, nullptr, 0));
-            if (!request.value || !WinHttpSetOption(request.value, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0) ||
-                !WinHttpSendRequest(request.value, nullptr, 0, nullptr, 0, 0, 0) || !WinHttpReceiveResponse(request.value, nullptr)) throw std::runtime_error("IPC connection");
-            auto socket = WinHttpWebSocketCompleteUpgrade(request.value, 0);
-            if (!socket) throw std::runtime_error("IPC upgrade");
-            {
-                std::lock_guard lock(g_socketMutex);
-                if (g_unloading) { WinHttpCloseHandle(socket); break; }
-                g_socket = socket;
+            WebSocket events(g_eventSocket);
+            events.Connect();
+            std::string message;
+            events.Exchange("sub -e focus_changed workspace_activated workspace_deactivated workspace_updated "
+                            "monitor_added monitor_removed monitor_updated user_config_changed", message);
+            auto reply = JsonObject::Parse(winrt::to_hstring(message));
+            if (!reply.GetNamedBoolean(L"success", false) || !reply.GetNamedObject(L"data").HasKey(L"subscriptionId"))
+                throw std::runtime_error("Subscription failed");
+            g_subscribed = true;
+            SetEvent(g_queryWake); // Cover changes between the first snapshot and subscription.
+            while (!g_unloading) {
+                events.Receive(message); // An idle subscription has no response deadline.
+                SetEvent(g_queryWake);
             }
+        } catch (...) { /* Poll while GlazeWM is unavailable or lacks these events. */ }
+        if (g_subscribed.exchange(false)) SetEvent(g_queryWake);
+        if (WaitForSingleObject(g_stop, 2000) != WAIT_TIMEOUT) break;
+    }
+    winrt::uninit_apartment();
+}
+
+void PublishMonitors(std::vector<Monitor> monitors) {
+    {
+        std::lock_guard lock(g_stateMutex);
+        if (g_monitors == monitors) return;
+        g_monitors = std::move(monitors);
+    }
+    SetEvent(g_uiWake);
+}
+
+void NetworkLoop() {
+    winrt::init_apartment(winrt::apartment_type::multi_threaded);
+    WorkspaceConfig config;
+    HANDLE wake[] = {g_stop, g_queryWake};
+    while (!g_unloading) {
+        try {
+            WebSocket queries(g_querySocket);
+            queries.Connect();
             while (!g_unloading) {
                 std::deque<std::string> commands;
                 { std::lock_guard lock(g_stateMutex); commands.swap(g_commands); }
                 std::string response;
                 for (auto& command : commands) {
-                    if (!Exchange(socket, command, response)) throw std::runtime_error("IPC command");
+                    queries.Exchange(command, response);
                     if (!JsonObject::Parse(winrt::to_hstring(response)).GetNamedBoolean(L"success", false))
                         Wh_Log(L"GlazeWM rejected focus command: %s", winrt::to_hstring(response).c_str());
                 }
-                if (!Exchange(socket, "query monitors", response)) throw std::runtime_error("IPC query");
+                queries.Exchange("query monitors", response);
                 auto monitors = ParseMonitors(response);
-                { std::lock_guard lock(g_stateMutex); g_monitors = std::move(monitors); }
-                if (WaitForSingleObject(g_stop, g_settings.refresh) != WAIT_TIMEOUT) break;
+                config.Refresh();
+                ApplyWorkspaceConfig(monitors, config.entries);
+                PublishMonitors(std::move(monitors));
+                // Periodic reconciliation also picks up config edits and missed events.
+                DWORD timeout = g_subscribed ? 1000 : g_settings.refresh;
+                if (WaitForMultipleObjects(ARRAYSIZE(wake), wake, FALSE, timeout) == WAIT_OBJECT_0) break;
             }
         } catch (...) { /* GlazeWM absent/restarting: hide stale data, then retry. */ }
-        CancelSocket(true);
-        { std::lock_guard lock(g_stateMutex); g_monitors.clear(); g_commands.clear(); }
+        PublishMonitors({});
+        { std::lock_guard lock(g_stateMutex); g_commands.clear(); }
         if (WaitForSingleObject(g_stop, 1000) != WAIT_TIMEOUT) break;
     }
     winrt::uninit_apartment();
@@ -223,20 +438,108 @@ FrameworkElement FindChildByName(FrameworkElement parent, PCWSTR name) {
     return EnumChildElements(parent, [=](auto child) { return child.Name() == name; });
 }
 
+FrameworkElement FindSelfOrChildByClassName(FrameworkElement content, PCWSTR className) {
+    if (!content) return nullptr;
+    auto matches = [=](const FrameworkElement& element) { return winrt::get_class_name(element) == className; };
+    return matches(content) ? content : EnumChildElements(content, matches);
+}
+
 struct Strip {
     HWND hwnd;
     FrameworkElement start{nullptr};
+    FrameworkElement repeater{nullptr};
+    FrameworkElement marginOwner{nullptr};
     Controls::Grid root{nullptr};
-    Controls::ScrollViewer view{nullptr};
+    Controls::Border view{nullptr};
     Controls::StackPanel panel{nullptr};
     Thickness originalMargin{};
-    winrt::Windows::Foundation::IInspectable originalLocalMargin{nullptr};
+    std::vector<std::pair<DependencyProperty, winrt::Windows::Foundation::IInspectable>> savedProperties;
     std::vector<std::pair<Controls::Button, winrt::event_token>> handlers;
     std::vector<Workspace> shown;
+    struct HiddenButton {
+        FrameworkElement element;
+        winrt::Windows::Foundation::IInspectable originalVisibility;
+    };
+    std::vector<HiddenButton> hidden;
     double reserved = 0;
 };
 // Accessed only on the taskbar UI thread.
 thread_local std::vector<Strip> g_strips;
+
+// On 26H2 a left margin on the repeater shifts the tray visuals without
+// moving their hit targets. Keep Start in layout as a zero-width spacer
+// and reserve the strip in its trailing margin, just as for visible Start.
+void PrepareSpacing(Strip& strip, bool frameIsContent) {
+    bool useRepeater = g_settings.hideStart && !frameIsContent;
+    strip.marginOwner = useRepeater ? strip.repeater : strip.start;
+    auto& owner = strip.marginOwner;
+    strip.originalMargin = owner.Margin();
+    auto save = [&](DependencyProperty property) {
+        strip.savedProperties.emplace_back(property, owner.ReadLocalValue(property));
+    };
+    save(FrameworkElement::MarginProperty());
+    if (g_settings.hideStart && frameIsContent) {
+        save(FrameworkElement::MinWidthProperty());
+        save(FrameworkElement::MaxWidthProperty());
+        save(UIElement::IsHitTestVisibleProperty());
+        auto control = owner.try_as<Controls::Control>();
+        if (control) save(Controls::Control::IsTabStopProperty());
+        owner.MinWidth(0);
+        owner.MaxWidth(0);
+        owner.IsHitTestVisible(false);
+        if (control) control.IsTabStop(false);
+    }
+}
+
+void ReserveSpace(Strip& strip, double reserve) {
+    if (strip.reserved == reserve) return;
+    auto margin = strip.originalMargin;
+    if (strip.marginOwner == strip.repeater) margin.Left += reserve;
+    else margin.Right += reserve;
+    strip.marginOwner.Margin(margin);
+    strip.reserved = reserve;
+}
+
+void RestoreSpacing(Strip& strip) {
+    for (const auto& [property, value] : strip.savedProperties) {
+        if (value == DependencyProperty::UnsetValue()) strip.marginOwner.ClearValue(property);
+        else strip.marginOwner.SetValue(property, value);
+    }
+}
+
+void RestoreVisibility(const Strip::HiddenButton& button) {
+    auto property = UIElement::VisibilityProperty();
+    if (button.originalVisibility == DependencyProperty::UnsetValue()) button.element.ClearValue(property);
+    else button.element.SetValue(property, button.originalVisibility);
+}
+
+void CollectAppButtons(FrameworkElement parent, std::vector<FrameworkElement>& buttons) {
+    for (int i = 0, count = Media::VisualTreeHelper::GetChildrenCount(parent); i < count; ++i) {
+        auto child = Media::VisualTreeHelper::GetChild(parent, i).try_as<FrameworkElement>();
+        if (!child) continue;
+        auto type = winrt::get_class_name(child);
+        if (type == L"Taskbar.TaskListButton" || type == L"Taskbar.TaskListLabeledButton") buttons.push_back(child);
+        else CollectAppButtons(child, buttons);
+    }
+}
+
+void UpdateHiddenButtons(Strip& strip) {
+    std::vector<FrameworkElement> targets;
+    if (strip.marginOwner == strip.repeater && strip.start) targets.push_back(strip.start);
+    if (g_settings.hideApps) CollectAppButtons(strip.repeater, targets);
+    // Explorer can detach or recycle an app button between snapshots.
+    std::erase_if(strip.hidden, [&](const auto& saved) {
+        if (std::find(targets.begin(), targets.end(), saved.element) != targets.end()) return false;
+        RestoreVisibility(saved);
+        return true;
+    });
+    for (const auto& element : targets) {
+        if (element.Visibility() == Visibility::Collapsed) continue;
+        if (std::none_of(strip.hidden.begin(), strip.hidden.end(), [&](const auto& saved) { return saved.element == element; }))
+            strip.hidden.push_back({element, element.ReadLocalValue(UIElement::VisibilityProperty())});
+        element.Visibility(Visibility::Collapsed);
+    }
+}
 void ClearButtons(Strip& strip) {
     for (auto& [button, token] : strip.handlers) button.Click(token);
     strip.handlers.clear();
@@ -246,8 +549,8 @@ void RemoveStrip(Strip& strip) {
     ClearButtons(strip);
     uint32_t index;
     if (strip.root.Children().IndexOf(strip.view, index)) strip.root.Children().RemoveAt(index);
-    if (strip.originalLocalMargin == DependencyProperty::UnsetValue()) strip.start.ClearValue(FrameworkElement::MarginProperty());
-    else strip.start.SetValue(FrameworkElement::MarginProperty(), strip.originalLocalMargin);
+    RestoreSpacing(strip);
+    for (const auto& button : strip.hidden) RestoreVisibility(button);
 }
 
 // Keep the same controls while focus/display state changes. Replacing a pressed
@@ -261,7 +564,6 @@ void UpdateButton(const Controls::Button& button, const Workspace& workspace) {
     auto grid = button.Content().as<Controls::Grid>();
     grid.FindName(L"Label").as<Controls::TextBlock>().Text(g_settings.names ? workspace.name : workspace.label);
     grid.FindName(L"ActiveLine").as<Controls::Border>().Visibility(workspace.focused ? Visibility::Visible : Visibility::Collapsed);
-    grid.FindName(L"DisplayedBackground").as<Controls::Border>().Visibility(workspace.displayed ? Visibility::Visible : Visibility::Collapsed);
     std::wstring accessible = L"GlazeWM " + workspace.name + L": " + workspace.label;
     if (workspace.focused) accessible += L" (focused)";
     else if (workspace.displayed) accessible += L" (displayed)";
@@ -270,52 +572,59 @@ void UpdateButton(const Controls::Button& button, const Workspace& workspace) {
 }
 
 Controls::Button MakeButton(const Workspace& workspace) {
-    // ThemeResource bindings remain live when Windows changes theme or enters
-    // high contrast. User labels are assigned as Text, never parsed as XAML.
+    // Match the 24-DIP tray icon pitch for numbers. Longer labels expand
+    // the cell symmetrically. Keep text centered and anchor the underline
+    // 3 DIPs above the bottom edge, like the compact taskbar app indicator.
     auto button = Markup::XamlReader::Load(LR"(<Button xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-        Padding="10,0" MinWidth="32" Margin="2,0" CornerRadius="6" BorderThickness="0"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Padding="0" MinWidth="24" MinHeight="0" Margin="0" CornerRadius="5" BorderThickness="0"
         Background="Transparent" FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="12"
-        Foreground="{ThemeResource SystemControlForegroundBaseHighBrush}" VerticalAlignment="Center" HorizontalContentAlignment="Stretch">
-        <Grid MinWidth="16">
-        <Border x:Name="DisplayedBackground" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Margin="-10,0,-10,0" CornerRadius="6" IsHitTestVisible="False" Background="{ThemeResource SystemControlBackgroundListLowBrush}"/>
-        <TextBlock x:Name="Label" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" VerticalAlignment="Center" TextAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="120"/>
-        <Border x:Name="ActiveLine" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Height="3" Width="16" CornerRadius="1.5" HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="0,0,0,1" Background="{ThemeResource SystemControlHighlightAccentBrush}"/>
+        Foreground="{ThemeResource SystemControlForegroundBaseHighBrush}" VerticalAlignment="Center"
+        HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch">
+        <Grid MinWidth="24">
+        <TextBlock x:Name="Label" Margin="6,0" VerticalAlignment="Center" TextAlignment="Center"/>
+        <Border x:Name="ActiveLine" Height="2" Width="10" CornerRadius="1" HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="0,0,0,3" Background="{ThemeResource SystemControlHighlightAccentBrush}"/>
         </Grid></Button>)").as<Controls::Button>();
     button.Height(g_settings.height);
-    auto grid = button.Content().as<Controls::Grid>();
-    // Keep room for the 16-DIP underline even when collapsed, so short labels
-    // stay centered and the button does not grow when it gains focus.
-    grid.Height(g_settings.height);
     UpdateButton(button, workspace);
     return button;
 }
 
+double MeasureStrip(const Controls::StackPanel& panel) {
+    panel.Measure({std::numeric_limits<float>::infinity(), static_cast<float>(g_settings.height)});
+    return panel.DesiredSize().Width;
+}
+
 bool ApplyStyle(XamlRoot xamlRoot, HWND hwnd) {
     auto content = xamlRoot.Content().try_as<FrameworkElement>();
-    if (!content) return false;
-    auto frame = EnumChildElements(content, [](auto child) { return winrt::get_class_name(child) == L"Taskbar.TaskbarFrame"; });
-    if (!frame) return false;
+    // The new 26H2 taskbar uses TaskbarFrame itself as Content. Older
+    // layouts put it directly inside a container. Check each taskbar separately.
+    auto frame = FindSelfOrChildByClassName(content, L"Taskbar.TaskbarFrame");
+    if (!frame) {
+        static thread_local bool reported = false;
+        if (content && !reported) {
+            Wh_Log(L"TaskbarFrame not found in XAML content (%s)", winrt::get_class_name(content).c_str());
+            reported = true;
+        }
+        return false;
+    }
     auto rootElement = FindChildByName(frame, L"RootGrid");
     auto root = rootElement ? rootElement.try_as<Controls::Grid>() : nullptr;
     if (!root) return false;
     auto repeater = FindChildByName(root, L"TaskbarFrameRepeater");
     if (!repeater) return false;
     auto start = EnumChildElements(repeater, [](auto child) { return Automation::AutomationProperties::GetAutomationId(child) == L"StartButton"; });
-    if (!start) return false;
+    if (!start && (!g_settings.hideStart || frame == content)) return false;
     auto it = std::find_if(g_strips.begin(), g_strips.end(), [&](auto& s) { return s.hwnd == hwnd; });
-    if (it != g_strips.end() && (it->start != start || it->root != root)) {
+    if (it != g_strips.end() && (it->start != start || it->root != root || it->repeater != repeater)) {
         RemoveStrip(*it); g_strips.erase(it); it = g_strips.end();
     }
     if (it == g_strips.end()) {
+        Wh_Log(L"Taskbar %p: TaskbarFrame is %s", hwnd, frame == content ? L"XamlRoot.Content" : L"a child of XamlRoot.Content");
         Strip s;
-        s.hwnd = hwnd; s.start = start; s.root = root; s.originalMargin = start.Margin();
-        s.originalLocalMargin = start.ReadLocalValue(FrameworkElement::MarginProperty());
+        s.hwnd = hwnd; s.start = start; s.root = root; s.repeater = repeater;
         s.panel = Controls::StackPanel(); s.panel.Orientation(Controls::Orientation::Horizontal);
-        s.view = Controls::ScrollViewer(); s.view.Content(s.panel);
-        s.view.HorizontalScrollMode(Controls::ScrollMode::Enabled);
-        s.view.HorizontalScrollBarVisibility(Controls::ScrollBarVisibility::Hidden);
-        s.view.VerticalScrollMode(Controls::ScrollMode::Disabled);
-        s.view.VerticalScrollBarVisibility(Controls::ScrollBarVisibility::Disabled);
+        s.view = Controls::Border(); s.view.Child(s.panel);
         s.view.HorizontalAlignment(HorizontalAlignment::Left);
         s.view.VerticalAlignment(VerticalAlignment::Top);
         Controls::Grid::SetColumnSpan(s.view, std::max(1u, root.ColumnDefinitions().Size()));
@@ -323,8 +632,10 @@ bool ApplyStyle(XamlRoot xamlRoot, HWND hwnd) {
         Controls::Canvas::SetZIndex(s.view, 100);
         root.Children().Append(s.view);
         g_strips.push_back(std::move(s)); it = std::prev(g_strips.end());
+        PrepareSpacing(*it, frame == content);
     }
     auto& s = *it;
+    if (s.marginOwner == repeater || g_settings.hideApps) UpdateHiddenButtons(s);
     MONITORINFOEXW info{}; info.cbSize = sizeof(info);
     GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &info);
     std::vector<Workspace> workspaces;
@@ -334,11 +645,13 @@ bool ApplyStyle(XamlRoot xamlRoot, HWND hwnd) {
         if (monitor == g_monitors.end()) monitor = std::find_if(g_monitors.begin(), g_monitors.end(), [&](auto& m) { return m.x == info.rcMonitor.left && m.y == info.rcMonitor.top; });
         if (monitor != g_monitors.end()) workspaces = monitor->workspaces;
     }
-    // Unsupported vertical/hidden Start layouts hide without reserving space.
-    if (root.ActualHeight() > root.ActualWidth() || start.Visibility() != Visibility::Visible) workspaces.clear();
+    if (root.ActualHeight() > root.ActualWidth() ||
+        (!g_settings.hideStart && start.Visibility() != Visibility::Visible)) workspaces.clear();
     if (s.shown != workspaces) {
         if (SameWorkspaceButtons(s.shown, workspaces)) {
-            for (size_t i = 0; i < workspaces.size(); ++i) UpdateButton(s.handlers[i].first, workspaces[i]);
+            for (size_t i = 0; i < workspaces.size(); ++i) {
+                if (s.shown[i] != workspaces[i]) UpdateButton(s.handlers[i].first, workspaces[i]);
+            }
         } else {
             ClearButtons(s);
             for (auto& workspace : workspaces) {
@@ -350,17 +663,15 @@ bool ApplyStyle(XamlRoot xamlRoot, HWND hwnd) {
         }
         s.shown = workspaces;
     }
-    s.panel.Measure({10000, static_cast<float>(g_settings.height)});
-    double width = workspaces.empty() ? 0 : std::min({static_cast<double>(s.panel.DesiredSize().Width), static_cast<double>(g_settings.maxWidth), root.ActualWidth() * .35});
+    double width = workspaces.empty() ? 0 : MeasureStrip(s.panel);
     double reserve = width ? width + 8 : 0;
-    if (s.reserved != reserve) {
-        auto margin = s.originalMargin; margin.Right += reserve;
-        start.Margin(margin); s.reserved = reserve;
-    }
+    ReserveSpace(s, reserve);
     if (s.view.Width() != width) s.view.Width(width);
     if (s.view.Height() != g_settings.height) s.view.Height(g_settings.height);
-    auto position = start.TransformToVisual(root).TransformPoint({0, 0});
-    Thickness placement{position.X + start.ActualWidth() + 4, std::max(0.0, position.Y + (start.ActualHeight() - g_settings.height) / 2), 0, 0};
+    auto position = s.marginOwner.TransformToVisual(root).TransformPoint({0, 0});
+    double left = s.marginOwner == repeater ? position.X - reserve + 4 : position.X + start.ActualWidth() + 4;
+    double centerY = g_settings.hideStart ? root.ActualHeight() / 2 : position.Y + start.ActualHeight() / 2;
+    Thickness placement{std::max(0.0, left), std::max(0.0, centerY - g_settings.height / 2.0), 0, 0};
     if (s.view.Margin() != placement) s.view.Margin(placement);
     auto visibility = width > 0 ? Visibility::Visible : Visibility::Collapsed;
     if (s.view.Visibility() != visibility) s.view.Visibility(visibility);
@@ -532,28 +843,51 @@ bool HookTaskbarDllSymbols() {
 }
 
 void RefreshLoop() {
-    ULONGLONG lastRefresh = 0;
+    HANDLE wake[] = {g_stop, g_uiWake};
+    ULONGLONG nextLayout = 0;
+    bool changed = false;
     while (!g_unloading) {
-        CancelSocket(false);
+        g_querySocket.Cancel(false);
+        g_eventSocket.Cancel(false);
         auto now = GetTickCount64();
-        if (now - lastRefresh >= static_cast<ULONGLONG>(std::min(g_settings.refresh, 500))) {
+        // Periodic layout checks cover taskbar recreation and new app buttons.
+        if (changed || now >= nextLayout) {
             if (auto taskbar = FindCurrentProcessTaskbarWnd()) ApplySettings(taskbar);
-            lastRefresh = now;
+            nextLayout = now + (g_settings.hideApps ? 300 : 1000);
         }
-        if (WaitForSingleObject(g_stop, 100) != WAIT_TIMEOUT) break;
+        DWORD result = WaitForMultipleObjects(ARRAYSIZE(wake), wake, FALSE, 100);
+        if (result == WAIT_OBJECT_0 || result == WAIT_FAILED) break;
+        changed = result == WAIT_OBJECT_0 + 1;
     }
 }
+void CloseWorkerEvents() {
+    for (auto event : {&g_stop, &g_queryWake, &g_uiWake}) {
+        if (*event) CloseHandle(*event);
+        *event = nullptr;
+    }
+}
+bool CreateWorkerEvents() {
+    g_stop = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+    g_queryWake = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+    g_uiWake = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+    if (g_stop && g_queryWake && g_uiWake) return true;
+    CloseWorkerEvents();
+    return false;
+}
 BOOL Wh_ModInit() {
+    g_settings.hideStart = Wh_GetIntSetting(L"hideStartButton");
+    g_settings.hideApps = Wh_GetIntSetting(L"hideTaskbarApps");
     g_settings.port = std::clamp(Wh_GetIntSetting(L"port"), 1, 65535);
     g_settings.refresh = std::clamp(Wh_GetIntSetting(L"refreshMs"), 100, 5000);
-    g_settings.maxWidth = std::clamp(Wh_GetIntSetting(L"maxWidth"), 48, 800);
     g_settings.height = std::clamp(Wh_GetIntSetting(L"buttonHeight"), 24, 48);
     auto mode = Wh_GetStringSetting(L"labelMode");
-    g_settings.names = mode && std::wstring_view(mode) == L"name";
+    g_settings.names = !mode || std::wstring_view(mode) != L"displayName";
     Wh_FreeStringSetting(mode);
+    auto path = Wh_GetStringSetting(L"configPath");
+    g_settings.configPath = path ? path : L"";
+    Wh_FreeStringSetting(path);
     if (!HookTaskbarDllSymbols()) return FALSE;
-    g_stop = CreateEvent(nullptr, TRUE, FALSE, nullptr);
-    return g_stop != nullptr;
+    return CreateWorkerEvents();
 }
 template <void (*Loop)()>
 DWORD WINAPI RunWorker(void*) noexcept {
@@ -569,8 +903,9 @@ DWORD WINAPI RunWorker(void*) noexcept {
 void StopWorkers() {
     g_unloading = true;
     if (g_stop) SetEvent(g_stop);
-    CancelSocket(true);
-    for (auto worker : {&g_network, &g_refresh}) {
+    g_querySocket.Cancel(true);
+    g_eventSocket.Cancel(true);
+    for (auto worker : {&g_network, &g_events, &g_refresh}) {
         if (!*worker) continue;
         WaitForSingleObject(*worker, INFINITE);
         CloseHandle(*worker);
@@ -585,7 +920,10 @@ void Wh_ModAfterInit() {
     if (!g_refresh) {
         StopWorkers();
         Wh_Log(L"Could not start background threads");
+        return;
     }
+    g_events = CreateThread(nullptr, 0, RunWorker<EventLoop>, nullptr, 0, nullptr);
+    if (!g_events) Wh_Log(L"Could not start event listener, using polling");
 }
 void Wh_ModSettingsChanged(BOOL* reload) { *reload = TRUE; }
 void Wh_ModBeforeUninit() {
@@ -593,5 +931,5 @@ void Wh_ModBeforeUninit() {
     if (auto taskbar = FindCurrentProcessTaskbarWnd()) ApplySettings(taskbar);
 }
 void Wh_ModUninit() {
-    if (g_stop) { CloseHandle(g_stop); g_stop = nullptr; }
+    CloseWorkerEvents();
 }

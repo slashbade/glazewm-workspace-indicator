@@ -6,8 +6,7 @@
 // failure without bringing up the Windows crash dialog.
 extern "C" __declspec(dllexport) BOOL StartTestWorkers() {
     std::set_terminate([] { TerminateProcess(GetCurrentProcess(), 77); });
-    g_stop = CreateEvent(nullptr, TRUE, FALSE, nullptr);
-    if (!g_stop) return FALSE;
+    if (!CreateWorkerEvents()) return FALSE;
     Wh_ModAfterInit();
-    return !g_unloading;
+    return !g_unloading && g_events;
 }

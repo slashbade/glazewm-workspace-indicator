@@ -1,45 +1,102 @@
-"""Exercise the production WinHTTP client against a peer that never replies.
-Run after scripts/build.ps1 -Test: python tests/stalled-peer.py
-"""
+"""Test event wakeups and stalled sockets after scripts/build.ps1 -Test."""
 import base64
 import hashlib
+import json
 from pathlib import Path
 import socket
 import subprocess
 import threading
+import time
 
 
-def serve(listener):
-    while True:
-        try:
-            peer, _ = listener.accept()
-        except OSError:
-            return
-        with peer:
+def receive(stream):
+    try:
+        header = stream.read(2)
+    except ConnectionResetError:
+        return None  # WinHTTP cancels pending reads on timeout and unload.
+    if not header or header[0] == 0x88:
+        return None
+    assert header[0] == 0x81 and header[1] & 0x80
+    size = header[1] & 127
+    if size == 126:
+        size = int.from_bytes(stream.read(2), "big")
+    mask = stream.read(4)
+    return bytes(b ^ mask[i % 4] for i, b in enumerate(stream.read(size))).decode()
+
+
+def send(peer, data):
+    payload = json.dumps(data).encode()
+    length = bytes([len(payload)]) if len(payload) < 126 else b"\x7e" + len(payload).to_bytes(2, "big")
+    peer.sendall(b"\x81" + length + payload)
+
+
+class MockWM:
+    def __init__(self, mode):
+        self.mode = mode
+        self.initial = threading.Event()
+        self.focus = "1"
+        self.pushed = None
+
+    def handle(self, peer):
+        with peer, peer.makefile("rb") as stream:
             peer.settimeout(8)
+            headers = []
+            for line in stream:
+                if line == b"\r\n":
+                    break
+                if line.lower().startswith(b"sec-websocket-key:"):
+                    headers.append(line)
+            if not headers:
+                return
+            key = headers[0].split(b":", 1)[1].strip()
+            accept = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+            peer.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+            while command := receive(stream):
+                if self.mode == "--stall-port":
+                    continue
+                if command.startswith("sub -e "):
+                    assert "focus_changed" in command
+                    if self.mode == "--fallback-port":
+                        send(peer, {"success": False, "error": "unsupported"})
+                        continue
+                    send(peer, {"success": True, "data": {"subscriptionId": "test"}})
+                    assert self.initial.wait(2)
+                    time.sleep(0.15)  # Let initial subscription reconciliation finish.
+                    self.focus = "2"
+                    self.pushed = time.perf_counter()
+                    send(peer, {"messageType": "event_subscription", "data": {"eventType": "focus_changed"}})
+                elif command == "query monitors":
+                    if self.mode == "--fallback-port" and self.initial.is_set() and self.focus == "1":
+                        self.focus = "2"
+                    if self.pushed is not None:
+                        elapsed = (time.perf_counter() - self.pushed) * 1000
+                        self.pushed = None
+                        print(f"Mock event to snapshot request in {elapsed:.2f} ms", flush=True)
+                    ws = {"type": "workspace", "id": self.focus, "name": self.focus, "hasFocus": True}
+                    send(peer, {"success": True, "data": {"monitors": [{"x": 0, "y": 0, "children": [ws]}]}})
+                    self.initial.set()
+                elif command == "command focus --workspace=3":
+                    self.focus = "3"
+                    send(peer, {"success": True})  # No event. The click itself must wake the client.
+                else:
+                    raise AssertionError(command)
+
+    def serve(self, listener):
+        while True:
             try:
-                request = b""
-                while b"\r\n\r\n" not in request:
-                    part = peer.recv(4096)
-                    if not part:
-                        break
-                    request += part
-                headers = dict(line.split(b":", 1) for line in request.split(b"\r\n")[1:] if b":" in line)
-                key = next(value.strip() for name, value in headers.items() if name.lower() == b"sec-websocket-key")
-                accept = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
-                peer.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n")
-                while peer.recv(4096):
-                    pass  # Deliberately never send a query response.
-            except (OSError, StopIteration):
-                pass
+                peer, _ = listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.handle, args=(peer,), daemon=True).start()
 
 
-with socket.socket() as listener:
-    listener.bind(("127.0.0.1", 0))
-    listener.listen()
-    threading.Thread(target=serve, args=(listener,), daemon=True).start()
-    result = subprocess.run(
-        [str(Path(__file__).resolve().parents[1] / "build" / "tests.exe"), "--stall-port", str(listener.getsockname()[1])],
-        timeout=12,
-    )
-    raise SystemExit(result.returncode)
+for mode in ("--wake-port", "--fallback-port", "--stall-port"):
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        server = MockWM(mode)
+        threading.Thread(target=server.serve, args=(listener,), daemon=True).start()
+        subprocess.run(
+            [str(Path(__file__).resolve().parents[1] / "build" / "tests.exe"), mode, str(listener.getsockname()[1])],
+            timeout=12, check=True,
+        )

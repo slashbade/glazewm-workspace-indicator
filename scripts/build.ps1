@@ -16,9 +16,11 @@ if ($Test) {
     & $compiler @flags '-shared' (Join-Path $root 'tests\host-exit.cpp') @libs '-o' (Join-Path $build 'host-exit-test.dll')
     if ($LASTEXITCODE -ne 0) { throw "Test DLL build failed: $LASTEXITCODE" }
     $output = Join-Path $build 'tests.exe'
+    # WindowsXamlManager requires a desktop application manifest with maxversiontested.
+    Copy-Item (Join-Path $root 'tests\tests.exe.manifest') $build -Force
     & $compiler @flags (Join-Path $root 'tests\tests.cpp') @libs '-o' $output
 } else {
-    $flags += @('-DWH_MOD_ID=L"glazewm-workspace-indicator"', '-DWH_MOD_VERSION=L"0.1.1"')
+    $flags += @('-DWH_MOD_ID=L"glazewm-workspace-indicator"', '-DWH_MOD_VERSION=L"0.1.5"')
     $output = Join-Path $build 'glazewm-workspace-indicator.dll'
     & $compiler @flags '-shared' (Join-Path $root 'glazewm-workspace-indicator.wh.cpp') (Join-Path $engine.FullName '64\windhawk.lib') @libs '-o' $output
 }
@@ -31,6 +33,8 @@ if ($Test) {
         & $output --host-exit
         if ($LASTEXITCODE -ne 0) { throw "Host exit test failed: $LASTEXITCODE" }
         Write-Output 'PASS: host exit without mod unload'
+        & $output --xaml
+        if ($LASTEXITCODE -ne 0) { throw "XAML layout test failed: $LASTEXITCODE" }
         & $output
         if ($LASTEXITCODE -ne 0) { throw "Tests failed: $LASTEXITCODE" }
     } finally { $env:PATH = $previousPath }
