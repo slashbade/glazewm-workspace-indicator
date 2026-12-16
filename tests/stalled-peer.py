@@ -33,6 +33,9 @@ def send(peer, data):
 class MockWM:
     def __init__(self, mode):
         self.mode = mode
+        self.handshakes = 0
+        self.redirected = False
+        self.queries = 0
         self.initial = threading.Event()
         self.focus = "1"
         self.pushed = None
@@ -42,11 +45,24 @@ class MockWM:
             peer.settimeout(8)
             headers = []
             for line in stream:
+                if line.startswith(b"GET /redirected "):
+                    self.redirected = True
                 if line == b"\r\n":
                     break
                 if line.lower().startswith(b"sec-websocket-key:"):
                     headers.append(line)
             if not headers:
+                return
+            self.handshakes += 1
+            if self.mode == "--handshake-port":
+                try:
+                    stream.read(1)
+                except ConnectionResetError:
+                    pass  # Cancelling the pending upgrade closes the TCP stream.
+                return
+            if self.mode == "--redirect-port":
+                port = peer.getsockname()[1]
+                peer.sendall(f"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode())
                 return
             key = headers[0].split(b":", 1)[1].strip()
             accept = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
@@ -60,12 +76,15 @@ class MockWM:
                         send(peer, {"success": False, "error": "unsupported"})
                         continue
                     send(peer, {"success": True, "data": {"subscriptionId": "test"}})
+                    if self.mode == "--idle-port":
+                        continue
                     assert self.initial.wait(2)
                     time.sleep(0.15)  # Let initial subscription reconciliation finish.
                     self.focus = "2"
                     self.pushed = time.perf_counter()
                     send(peer, {"messageType": "event_subscription", "data": {"eventType": "focus_changed"}})
                 elif command == "query monitors":
+                    self.queries += 1
                     if self.mode == "--fallback-port" and self.initial.is_set() and self.focus == "1":
                         self.focus = "2"
                     if self.pushed is not None:
@@ -90,7 +109,8 @@ class MockWM:
             threading.Thread(target=self.handle, args=(peer,), daemon=True).start()
 
 
-for mode in ("--wake-port", "--fallback-port", "--stall-port"):
+for mode in ("--wake-port", "--fallback-port", "--stall-port",
+             "--handshake-port", "--redirect-port", "--idle-port"):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
@@ -100,3 +120,7 @@ for mode in ("--wake-port", "--fallback-port", "--stall-port"):
             [str(Path(__file__).resolve().parents[1] / "build" / "tests.exe"), mode, str(listener.getsockname()[1])],
             timeout=12, check=True,
         )
+        assert server.handshakes, "mock handshake never reached the server"
+        assert not server.redirected, "client followed an HTTP redirect"
+        if mode == "--idle-port":
+            assert 1 <= server.queries <= 2, f"unexpected idle queries: {server.queries}"

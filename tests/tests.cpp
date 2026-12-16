@@ -1,5 +1,6 @@
 #include "../glazewm-workspace-indicator.wh.cpp"
 #include <winrt/Windows.UI.Xaml.Hosting.h>
+#include <psapi.h>
 #include <chrono>
 #include <iostream>
 #include <stdexcept>
@@ -26,6 +27,7 @@ void TestWorkspaceConfig() {
     Check(first.size() == 4 && first[3].focused && first[3].displayed && !first[0].displayed &&
           second[0].displayed && !second[3].displayed && SameWorkspaceButtons(first, second),
           "all configured buttons with per-monitor runtime state");
+    g_monitors = snapshot;
     FocusWorkspace(first[2].name);
     Check(g_commands == std::deque<std::string>{"command focus --workspace=6"}, "focus inactive workspace");
     g_commands.clear();
@@ -67,8 +69,103 @@ void TestConfigReload() {
     Check(config.entries.size() == 1, "first read");
     rewrite("workspaces:\n  - name: '1'\n  - name: '9'\n", 40000000);
     Check(config.entries.size() == 2 && config.entries.back().name == L"9", "automatic addition");
+    Check(CreateWorkerEvents(), "config notification events");
+    ConfigWatch watch(path);
+    Check(watch.change != INVALID_HANDLE_VALUE, "start config watch");
     rewrite("workspaces:\n  - name: '9'\n", 70000000);
+    Check(WaitForSingleObject(watch.change, 1000) == WAIT_OBJECT_0, "file change notification");
+    config.modified = {};
+    config.entries.clear();
+    g_settings.refresh = 2000;
+    bool refreshed = watch.Wait(config);
+    Check(refreshed, "watch handles file change");
+    g_settings.refresh = 300;
+    CloseWorkerEvents();
     Check(config.entries.size() == 1 && config.entries.front().name == L"9", "automatic removal");
+}
+
+
+void TestInputLimits() {
+    std::string yaml = "workspaces:\n";
+    for (size_t i = 0; i < kMaxWorkspaces; ++i) yaml += "- name: " + std::to_string(i) + "\n";
+    Check(ParseWorkspaceConfig(yaml).size() == kMaxWorkspaces, "allow bounded workspace list");
+    Check(ParseWorkspaceConfig(yaml + "- name: extra\n").empty(), "reject excessive control count");
+    Check(ParseWorkspaceConfig("workspaces:\n- name: " + std::string(kMaxText + 1, 'x')).empty(),
+          "reject oversized workspace name");
+    g_settings.configPath = LR"(\\example.invalid\share\config.yaml)";
+    Check(WorkspaceConfigPath().empty(), "reject UNC config path");
+    g_settings.configPath.clear();
+    for (double value : {1.5, 1e100, -1e100, std::numeric_limits<double>::quiet_NaN()}) {
+        bool rejected = false;
+        try { Coordinate(value); } catch (const std::runtime_error&) { rejected = true; }
+        Check(rejected, "invalid monitor coordinate");
+    }
+    g_monitors.clear();
+    FocusWorkspace(L"1");
+    Check(g_commands.empty(), "ignore clicks on stale UI");
+}
+
+void TestStripCleanup() {
+    auto hwnd = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE,
+                                nullptr, GetModuleHandle(nullptr), nullptr);
+    Check(hwnd && CreateWorkerEvents(), "create mock taskbar window");
+    g_updateMessage = RegisterWindowMessageW(L"GlazeWM_Indicator_Test");
+    g_taskbar = hwnd;
+    Check(WindhawkUtils::SetWindowSubclassFromAnyThread(hwnd, TaskbarProc, 0), "install subclass");
+    Controls::Grid root;
+    Controls::Button start;
+    start.MinWidth(32);
+    auto& strip = g_strips.emplace_back();
+    strip.hwnd = hwnd;
+    strip.root = root;
+    strip.start = start;
+    strip.view = Controls::Border();
+    strip.panel = Controls::StackPanel();
+    strip.view.Child(strip.panel);
+    root.Children().Append(strip.view);
+    g_settings.hideStart = true;
+    PrepareSpacing(strip, true);
+    ReserveSpace(strip, 100);
+    SyncButtons(strip, {{L"id", L"1", L"one"}});
+    auto button = strip.handlers.front().first;
+    SyncButtons(strip, {{L"id", L"1", L"one", true, true}});
+    Check(strip.handlers.front().first == button, "focus preserves native control");
+    DetachStrip(hwnd);
+    Check(root.Children().Size() == 0 && start.MinWidth() == 32 && start.IsHitTestVisible() &&
+          start.Margin() == Thickness{} && g_strips.empty(), "disconnect restores taskbar");
+    SendMessageW(hwnd, WM_DISPLAYCHANGE, 0, 0);
+    Check(WaitForSingleObject(g_uiWake, 0) == WAIT_OBJECT_0, "display change wakes UI");
+    DestroyWindow(hwnd);
+    Check(!g_taskbar, "release destroyed taskbar");
+    CloseWorkerEvents();
+}
+
+void ProfileXaml() {
+    using Clock = std::chrono::steady_clock;
+    Strip strip{};
+    strip.panel = Controls::StackPanel();
+    strip.panel.Orientation(Controls::Orientation::Horizontal);
+    std::vector<Workspace> items;
+    for (int i = 1; i <= 9; ++i)
+        items.push_back({L"", std::to_wstring(i), std::to_wstring(i)});
+    auto render = [&] {
+        SyncButtons(strip, items);
+        strip.panel.Arrange({0, 0, static_cast<float>(MeasureStrip(strip.panel)), 32});
+    };
+    auto start = Clock::now();
+    render();
+    auto initial = Clock::now();
+    for (int i = 0; i < 1000; ++i) {
+        items[(i + 8) % 9].focused = false;
+        items[i % 9].focused = true;
+        render();
+    }
+    auto end = Clock::now();
+    std::cout << "Detached XAML, nine buttons, creation_ms="
+              << std::chrono::duration<double, std::milli>(initial - start).count()
+              << " mean_focus_update_us="
+              << std::chrono::duration<double, std::micro>(end - initial).count() / 1000 << '\n';
+    ClearButtons(strip);
 }
 
 void TestStripWidth() {
@@ -205,6 +302,38 @@ void TestEventWake(int port, bool fallback) {
     std::cout << (fallback ? "PASS: polling fallback" : "PASS: event wakeup")
               << ", mock click to UI notification in " << elapsed.count() << " ms\n";
 }
+
+// Measure the workers in isolation. This process has no Explorer taskbar.
+void ProfileWorkers() {
+    auto cpu = [] {
+        FILETIME created, exited, kernel, user;
+        Check(GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user), "CPU sample");
+        auto ticks = [](FILETIME time) { return (ULONGLONG(time.dwHighDateTime) << 32) | time.dwLowDateTime; };
+        return ticks(kernel) + ticks(user);
+    };
+    auto memory = [] {
+        PROCESS_MEMORY_COUNTERS_EX counters{};
+        Check(GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters),
+                                   sizeof(counters)), "memory sample");
+        return static_cast<long long>(counters.PrivateUsage / 1024);
+    };
+    auto baseline = memory();
+    StartWorkersForTest();
+    Sleep(2000);
+    auto first = cpu();
+    auto start = GetTickCount64();
+    Sleep(30000);
+    auto elapsed = GetTickCount64() - start;
+    auto used = cpu() - first;
+    auto delta = memory() - baseline;
+    bool subscribed = g_subscribed;
+    auto stop = GetTickCount64();
+    UnloadForTest();
+    std::cout << "subscribed=" << subscribed << " elapsed_ms=" << elapsed
+              << " cpu_ms=" << used / 10000.0 << " private_delta_KiB=" << delta
+              << " shutdown_ms=" << GetTickCount64() - stop << '\n';
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string(argv[1]) == "--host-exit") {
@@ -218,16 +347,38 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "--xaml") {
             winrt::init_apartment(winrt::apartment_type::single_threaded);
             auto manager = Hosting::WindowsXamlManager::InitializeForCurrentThread();
+            ProfileXaml();
             TestFrameLookup();
             TestTaskbarSpacing();
             TestStripWidth();
+            TestStripCleanup();
             manager.Close();
             std::cout << "PASS: XAML frame lookup, hidden Start spacing, restoration and full strip width\n";
             return 0;
         }
         winrt::init_apartment();
+        if (argc == 2 && std::string(argv[1]) == "--profile") {
+            ProfileWorkers();
+            return 0;
+        }
         if (argc == 3 && (std::string(argv[1]) == "--wake-port" || std::string(argv[1]) == "--fallback-port")) {
             TestEventWake(std::stoi(argv[2]), std::string(argv[1]) == "--fallback-port");
+            return 0;
+        }
+        if (argc == 3 && (std::string(argv[1]) == "--handshake-port" ||
+                          std::string(argv[1]) == "--redirect-port" ||
+                          std::string(argv[1]) == "--idle-port")) {
+            g_settings.port = std::stoi(argv[2]);
+            g_settings.configPath = L"missing-test-config.yaml";
+            StartWorkersForTest();
+            bool idle = std::string(argv[1]) == "--idle-port";
+            Sleep(idle ? 2600 : 400);
+            bool subscribed = g_subscribed;
+            auto before = GetTickCount64();
+            UnloadForTest();
+            Check(subscribed == idle, "mock subscription state");
+            Check(GetTickCount64() - before < 1000, "cancel handshake / idle subscription");
+            std::cout << "PASS: " << argv[1] << '\n';
             return 0;
         }
         if (argc == 3 && std::string(argv[1]) == "--stall-port") {
@@ -283,12 +434,18 @@ int main(int argc, char** argv) {
         rejected = false;
         try { ParseMonitors("not json"); } catch (...) { rejected = true; }
         Check(rejected, "malformed JSON rejected");
+        TestInputLimits();
+        g_monitors = monitors;
+        FocusWorkspace(L"");
+        FocusWorkspace(std::wstring(L"a\0b", 3));
+        FocusWorkspace(std::wstring(kMaxText + 1, L'a'));
         FocusWorkspace(w[0].name);
         FocusWorkspace(L"-聊天");
         FocusWorkspace(L"two words");
         FocusWorkspace(L"two\u3000words");
         Check(g_commands == std::deque<std::string>{"command focus --workspace=1", "command focus --workspace=-聊天"},
               "focus by configured name with one IPC argument");
+        g_monitors.clear();
         g_commands.clear(); // Tests never change the user's focused workspace.
         std::cout << "PASS: parsing, Unicode, state distinctions, command validation\n";
 

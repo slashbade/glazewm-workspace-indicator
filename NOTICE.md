@@ -2,8 +2,8 @@
 
 This project is distributed under GPL-3.0-or-later.
 
-The TaskbarHost discovery, taskbar symbol declarations and UI-thread dispatch
-bridge are adapted from these Windhawk mods:
+The TaskbarHost discovery and taskbar symbol declarations are adapted from
+these Windhawk mods:
 
 - [Start button always on the left](https://github.com/ramensoftware/windhawk-mods/blob/main/mods/taskbar-start-button-position.wh.cpp), by m417z, published under GNU GPL v3.
 - [Hide Start Button](https://github.com/ramensoftware/windhawk-mods/blob/main/mods/hide-start-button.wh.cpp), by ptrkhh, itself based on the above mod.
